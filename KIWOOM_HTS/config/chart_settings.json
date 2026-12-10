@@ -1,0 +1,51 @@
+{
+    "sma": {
+        "enabled": true,
+        "lines": {
+            "5": "#ff4c4c",
+            "10": "#4c8cff",
+            "20": "#ffcc00",
+            "60": "#4cff4c",
+            "120": "#ff4cff"
+        }
+    },
+    "bb": {
+        "enabled": true,
+        "period": 20,
+        "mult": 2.0,
+        "color": "#00d4ff"
+    },
+    "vwap": {
+        "enabled": false,
+        "color": "#ff9900"
+    },
+    "vol_ma": {
+        "enabled": false,
+        "periods": [
+            5,
+            20
+        ],
+        "colors": [
+            "#ffcc00",
+            "#ff4cff"
+        ]
+    },
+    "macd": {
+        "enabled": true,
+        "fast": 12,
+        "slow": 26,
+        "signal": 9
+    },
+    "rsi": {
+        "enabled": true,
+        "period": 14,
+        "overbought": 70,
+        "oversold": 30
+    },
+    "stoch": {
+        "enabled": false,
+        "period": 12,
+        "k": 5,
+        "d": 5
+    }
+}

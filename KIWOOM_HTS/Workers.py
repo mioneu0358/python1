@@ -4,8 +4,6 @@ from datetime import datetime
 from queue import Queue
 from PySide6.QtCore import QThread, Signal
 
-
-
 class SystemInitWorker(QThread):
     # (성공여부, 잔고데이터, 종목리스트) 반환
     finished = Signal(bool, dict, list)
@@ -72,29 +70,39 @@ class ChartDataWorker(QThread):
 # 스레드 간 공유될 실시간 호가 버퍼 (가장 최신 호가 상태만 유지)
 realtime_hoga_buffer = {}
 
+
 class KiwoomWebSocketWorker(QThread):
+    # 실시간 체결 시그널: (종목코드, 현재가, 체결량)
+    tick_received = Signal(str, int, int)
+
     def __init__(self, token):
         super().__init__()
         self.token = token
-        self.current_stk = ""
+        self.subscribed_stocks = set()
         self.is_running = True
 
     def subscribe(self, stock_code):
-        """UI 스레드에서 새 종목 검색 시 호출하여 구독 대상 변경"""
-        self.current_stk = stock_code
-        # TODO: 키움 서버로 '기존 구독 해지 및 새 종목 구독' JSON 패킷 전송 로직 추가
+        """새 차트 탭이 열릴 때 호출하여 실시간 구독 대상에 추가"""
+        if stock_code not in self.subscribed_stocks:
+            self.subscribed_stocks.add(stock_code)
+            # TODO: 키움 웹소켓 서버로 실시간 체결(0B) 구독 JSON 패킷 전송
+
+    def unsubscribe(self, stock_code):
+        """차트 탭을 닫을 때 호출하여 구독 해지"""
+        if stock_code in self.subscribed_stocks:
+            self.subscribed_stocks.remove(stock_code)
+            # TODO: 키움 웹소켓 서버로 구독 해지 JSON 패킷 전송
+
+    def stop(self):
+        """프로그램 종료 시 스레드 안전 종료"""
+        self.is_running = False
 
     def run(self):
-        # TODO: 키움 웹소켓 URL 연결 (websocket-client 라이브러리 활용)
+        # TODO: 키움 웹소켓 URL 연결 및 수신 루프
         while self.is_running:
-            # 서버에서 받은 수신 데이터라고 가정 (Raw JSON)
-            # raw_data = ws.recv() 
-            # parsed = json.loads(raw_data)
-            
-            # realtime_hoga_buffer[parsed['stk_cd']] = parsed
-            
-            self.msleep(10) # 임시 대기
-
+            # 향후 수신 JSON 파싱 후 아래 형식으로 방출:
+            # self.tick_received.emit(stk_cd, price, tick_vol)
+            self.msleep(50)
 
 class HogaDataWorker(QThread):
     finished = Signal(bool, str, dict)
