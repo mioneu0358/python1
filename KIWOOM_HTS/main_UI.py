@@ -2,6 +2,7 @@ import sys
 import os
 import math
 import json
+from datetime import datetime
 import py_compile
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
@@ -1183,6 +1184,12 @@ class SingleChartTab(QWidget):
         self.proxy_click = pg.SignalProxy(
             self.price_plot.scene().sigMouseClicked, rateLimit=60, slot=self.mouseClicked
         )
+         # 실시간 틱 누적 및 캔들 자동 생성 / 렌더링 스로틀링 상태
+        self.current_tick_count = 0
+        self._pending_new_candle = False
+        self._redraw_timer = QTimer(self)
+        self._redraw_timer.setSingleShot(True)
+        self._redraw_timer.timeout.connect(self._flush_realtime_chart)
 
         self.request_new_data()
 
@@ -1540,6 +1547,8 @@ class SingleChartTab(QWidget):
                 plt.hideAxis("bottom")
 
     def request_new_data(self):
+        self.current_tick_count = 0
+        self._pending_new_candle = False
         selected_tf = self.tf_combo.currentText()
         self.worker = ChartDataWorker(self.main_ui.api, self.stock_code, selected_tf)
         self.worker.finished.connect(self.draw_chart)
@@ -1803,16 +1812,98 @@ class SingleChartTab(QWidget):
         self.update_y_auto_scale()
         self._update_hover_readouts(total_len - 1)
 
-    def update_realtime_tick(self, price, tick_vol):
-        """웹소켓 실시간 체결가 및 체결량을 마지막 캔들에 반영합니다."""
+    def _calc_candle_bucket(self, timeframe, exec_time, last_dt_str):
+        """현재 주기(timeframe)와 체결시간(HHMMSS)을 바탕으로 (새 봉 생성 여부, 새 타임스탬프)를 판별합니다."""
+        today_str = datetime.now().strftime("%Y%m%d")
+        hhmmss = exec_time.zfill(6)[:6]
+
+        # 1) 분봉 (1분 / 3분 / 5분)
+        if timeframe.startswith("분봉("):
+            minute_unit = int(timeframe.replace("분봉(", "").replace("분)", ""))
+            hh = hhmmss[0:2]
+            mm = int(hhmmss[2:4])
+            bucket_mm = (mm // minute_unit) * minute_unit
+            bucket_dt = f"{today_str}{hh}{bucket_mm:02d}00"
+
+            # 마지막 봉의 YYYYMMDDHHMM(12자리)와 비교
+            last_key = last_dt_str[:12]
+            curr_key = bucket_dt[:12]
+            if curr_key > last_key:
+                return True, bucket_dt
+            return False, last_dt_str
+
+        # 2) 틱봉 (10틱)
+        if timeframe.startswith("틱("):
+            tick_unit = int(timeframe.replace("틱(", "").replace("틱)", ""))
+            self.current_tick_count += 1
+            if self.current_tick_count > tick_unit:
+                self.current_tick_count = 1
+                return True, f"{today_str}{hhmmss}"
+            return False, last_dt_str
+
+        # 3) 일봉
+        if timeframe == "일봉":
+            if today_str > last_dt_str[:8]:
+                return True, today_str
+            return False, last_dt_str
+
+        # 4) 주봉 (ISO 연도-주차 비교)
+        if timeframe == "주봉":
+            try:
+                last_week = datetime.strptime(last_dt_str[:8], "%Y%m%d").isocalendar()[:2]
+                curr_week = datetime.strptime(today_str, "%Y%m%d").isocalendar()[:2]
+                if curr_week > last_week:
+                    return True, today_str
+            except ValueError:
+                pass
+            return False, last_dt_str
+
+        # 5) 월봉 (YYYYMM 비교)
+        if timeframe == "월봉":
+            if today_str[:6] > last_dt_str[:6]:
+                return True, today_str
+            return False, last_dt_str
+
+        return False, last_dt_str
+
+    def update_realtime_tick(self, price, tick_vol, exec_time):
+        """웹소켓 실시간 체결 데이터를 마지막 봉에 반영하거나 주기 경계에서 새 캔들을 생성합니다."""
         if not self.chart_data:
             return
-        idx, o, h, l, c, v, dt_str = self.chart_data[-1]
-        new_h = max(h, price)
-        new_l = min(l, price)
-        new_v = v + tick_vol
-        self.chart_data[-1] = (idx, o, new_h, new_l, price, new_v, dt_str)
+
+        idx, o, h, l, c, v, last_dt_str = self.chart_data[-1]
+        timeframe = self.tf_combo.currentText()
+
+        is_new_candle, target_dt = self._calc_candle_bucket(timeframe, exec_time, last_dt_str)
+
+        if is_new_candle:
+            new_idx = idx + 1
+            self.chart_data.append((new_idx, price, price, price, price, tick_vol, target_dt))
+            self._pending_new_candle = True
+        else:
+            new_h = max(h, price)
+            new_l = min(l, price)
+            new_v = v + tick_vol
+            self.chart_data[-1] = (idx, o, new_h, new_l, price, new_v, last_dt_str)
+
+        # 고빈도 체결 시 UI 과부하를 막기 위해 최대 250ms 간격으로 묶어서 렌더링
+        if not self._redraw_timer.isActive():
+            self._redraw_timer.start(250)
+
+    def _flush_realtime_chart(self):
+        """버퍼링된 실시간 틱 변경 사항을 차트에 반영하고, 최신 구간 조회 중이면 X축을 1칸 추적합니다."""
+        if not self.chart_data:
+            return
+
+        prev_x_min, prev_x_max = self.price_plot.viewRange()[0]
+        last_idx = len(self.chart_data) - 1
+        was_following_latest = prev_x_max >= (last_idx - 3)
+
         self.draw_chart(True, self.stock_code, self.chart_data, keep_range=True)
+
+        if self._pending_new_candle and was_following_latest:
+            self.price_plot.setXRange(prev_x_min + 1, prev_x_max + 1, padding=0)
+        self._pending_new_candle = False
 
     def find_clicked_trendline(self, scene_pos, threshold_px=10.0):
         """화면 픽셀 좌표 기준으로 클릭 지점 10px 이내의 추세선을 탐색합니다."""
@@ -2211,11 +2302,7 @@ class HTSMainWindow(QMainWindow):
         self.ticker_label.setStyleSheet("color: #ff9900; font-weight: bold; font-size: 13px;")
         self.statusbar.addWidget(self.ticker_label)
 
-        self.ticker_messages = [
-            "[시스템] 키움 API 모의투자 서버 연결 완료",
-            "[체결알림] 삼성전자 50주 @ 75,000원 매수 체결 완료",
-            "[내 수익률] 총 평가손익: +125,000원 (+1.25%)"
-        ]
+        self.ticker_messages = []
         self.current_ticker_idx = 0
         self.update_ticker()
 
@@ -2224,8 +2311,9 @@ class HTSMainWindow(QMainWindow):
         self.ticker_timer.start(3000)
 
     def update_ticker(self):
-        self.ticker_label.setText("  ▶  " + self.ticker_messages[self.current_ticker_idx])
-        self.current_ticker_idx = (self.current_ticker_idx + 1) % len(self.ticker_messages)
+        if self.ticker_messages:
+            self.ticker_label.setText("  ▶  " + self.ticker_messages[self.current_ticker_idx])
+            self.current_ticker_idx = (self.current_ticker_idx + 1) % len(self.ticker_messages)
 
     def open_algo_settings(self):
         dialog = AlgoSettingsDialog(self)
@@ -2425,12 +2513,24 @@ class HTSMainWindow(QMainWindow):
             self.hoga_timer.timeout.connect(self.request_hoga_update)
         self.hoga_timer.start(1500)
 
-    def on_realtime_tick(self, stock_code, price, tick_vol):
+    def on_realtime_tick(self, stock_code, price, tick_vol, exec_time):
         """웹소켓 실시간 체결 데이터를 해당 종목의 열린 차트 탭에 전달합니다."""
         for i in range(self.chart_tabs.count()):
             tab = self.chart_tabs.widget(i)
             if isinstance(tab, SingleChartTab) and tab.stock_code == stock_code:
-                tab.update_realtime_tick(price, tick_vol)
+                tab.update_realtime_tick(price, tick_vol, exec_time)
+    
+    def on_ws_status_changed(self, msg):
+        self.statusbar.showMessage(msg, 4000)
+
+    def closeEvent(self, event):
+        """프로그램 종료 시 백그라운드 웹소켓 스레드와 호가 타이머를 안전하게 종료합니다."""
+        if hasattr(self, "hoga_timer"):
+            self.hoga_timer.stop()
+        if hasattr(self, "ws_worker"):
+            self.ws_worker.stop()
+            self.ws_worker.wait(2000)
+        super().closeEvent(event)
 
     def request_hoga_update(self):
         """1.5초 주기로 현재 선택 종목의 호가 데이터를 백그라운드 요청합니다."""
@@ -2511,8 +2611,12 @@ if __name__ == "__main__":
         window = HTSMainWindow(api_handler=kiwoom_api)
         window.fetch_initial_data()
 
-        window.ws_worker = KiwoomWebSocketWorker(token=kiwoom_api.access_token)
+        window.ws_worker = KiwoomWebSocketWorker(
+            token=kiwoom_api.access_token,
+            is_mock=kiwoom_api.is_mock
+        )
         window.ws_worker.tick_received.connect(window.on_realtime_tick)
+        window.ws_worker.status_changed.connect(window.on_ws_status_changed)
         window.ws_worker.start()
 
         window.show()

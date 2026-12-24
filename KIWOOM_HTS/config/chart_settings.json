@@ -20,7 +20,7 @@
         "color": "#ff9900"
     },
     "vol_ma": {
-        "enabled": false,
+        "enabled": true,
         "periods": [
             5,
             20
@@ -37,7 +37,7 @@
         "signal": 9
     },
     "rsi": {
-        "enabled": true,
+        "enabled": false,
         "period": 14,
         "overbought": 70,
         "oversold": 30

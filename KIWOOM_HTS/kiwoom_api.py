@@ -9,7 +9,7 @@ class KiwoomRestAPI:
         self.app_secret = app_secret
         # 모의투자 및 실투자 도메인 분리
         self.base_url = "https://mockapi.kiwoom.com" if is_mock else "https://api.kiwoom.com"
-        
+        self.is_mock = is_mock
         self.access_token = None
         self.expires_dt = None
 

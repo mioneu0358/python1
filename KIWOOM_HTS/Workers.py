@@ -1,7 +1,7 @@
 # Workers.py
-import json
+import json, asyncio,websockets
 from datetime import datetime
-from queue import Queue
+from queue import Queue, Empty
 from PySide6.QtCore import QThread, Signal
 
 class SystemInitWorker(QThread):
@@ -72,37 +72,184 @@ realtime_hoga_buffer = {}
 
 
 class KiwoomWebSocketWorker(QThread):
-    # 실시간 체결 시그널: (종목코드, 현재가, 체결량)
-    tick_received = Signal(str, int, int)
+    # 실시간 체class KiwoomWebSocketWorker(QThread):
+    # 실시간 체결 시그널: (종목코드, 현재가, 체결량, 체결시간 HHMMSS)
+    tick_received = Signal(str, int, int, str)
+    # 연결 상태 안내 시그널 (상태바 표시용)
+    status_changed = Signal(str)
 
-    def __init__(self, token):
+    REAL_WS_URL = "wss://api.kiwoom.com:10000/api/dostk/websocket"
+    MOCK_WS_URL = "wss://mockapi.kiwoom.com:10000/api/dostk/websocket"
+
+    def __init__(self, token, is_mock=True):
         super().__init__()
         self.token = token
+        self.is_mock = is_mock
+        self.ws_url = self.MOCK_WS_URL if is_mock else self.REAL_WS_URL
+
         self.subscribed_stocks = set()
+        self.cmd_queue = Queue()
         self.is_running = True
 
     def subscribe(self, stock_code):
-        """새 차트 탭이 열릴 때 호출하여 실시간 구독 대상에 추가"""
-        if stock_code not in self.subscribed_stocks:
+        """새 차트 탭이 열릴 때 호출하여 실시간 체결(0B) 구독 대상에 추가"""
+        if stock_code and stock_code not in self.subscribed_stocks:
             self.subscribed_stocks.add(stock_code)
-            # TODO: 키움 웹소켓 서버로 실시간 체결(0B) 구독 JSON 패킷 전송
+            self.cmd_queue.put(("REG", stock_code))
 
     def unsubscribe(self, stock_code):
-        """차트 탭을 닫을 때 호출하여 구독 해지"""
+        """차트 탭을 닫을 때 호출하여 실시간 구독 해지"""
         if stock_code in self.subscribed_stocks:
             self.subscribed_stocks.remove(stock_code)
-            # TODO: 키움 웹소켓 서버로 구독 해지 JSON 패킷 전송
+            self.cmd_queue.put(("REMOVE", stock_code))
 
     def stop(self):
-        """프로그램 종료 시 스레드 안전 종료"""
+        """프로그램 종료 시 웹소켓 루프 안전 종료"""
         self.is_running = False
+        self.cmd_queue.put(("STOP", None))
 
     def run(self):
-        # TODO: 키움 웹소켓 URL 연결 및 수신 루프
+        """QThread 내부에 독립 asyncio 이벤트 루프를 생성해 웹소켓 실행"""
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        try:
+            loop.run_until_complete(self._connect_loop())
+        finally:
+            loop.close()
+
+    async def _connect_loop(self):
+        """연결 끊김 시 3초 간격으로 자동 재연결하는 메인 루프"""
         while self.is_running:
-            # 향후 수신 JSON 파싱 후 아래 형식으로 방출:
-            # self.tick_received.emit(stk_cd, price, tick_vol)
-            self.msleep(50)
+            try:
+                self.status_changed.emit("[웹소켓] 키움 실시간 서버 연결 시도 중...")
+                async with websockets.connect(
+                    self.ws_url,
+                    ping_interval=None,   # 키움 자체 PING 패킷을 사용하므로 라이브러리 기본 ping 비활성화
+                    close_timeout=3
+                ) as ws:
+                    # 1. 로그인 인증
+                    login_ok = await self._login(ws)
+                    if not login_ok:
+                        self.status_changed.emit("[웹소켓] 로그인 인증 실패 (3초 후 재시도)")
+                        await asyncio.sleep(3)
+                        continue
+
+                    self.status_changed.emit("[웹소켓] 실시간 시세 서버 연결 완료")
+
+                    # 2. 접속 전 대기 중이거나 재연결 전 구독 중이던 종목 일괄 복구
+                    self._drain_stale_commands()
+                    if self.subscribed_stocks:
+                        await self._send_reg(ws, list(self.subscribed_stocks), refresh="1")
+
+                    # 3. 수신 태스크와 명령 송신 태스크를 단일 스레드에서 동시 실행
+                    recv_task = asyncio.create_task(self._recv_loop(ws))
+                    send_task = asyncio.create_task(self._cmd_sender_loop(ws))
+
+                    done, pending = await asyncio.wait(
+                        [recv_task, send_task],
+                        return_when=asyncio.FIRST_COMPLETED
+                    )
+                    for task in pending:
+                        task.cancel()
+
+            except Exception as e:
+                if self.is_running:
+                    self.status_changed.emit(f"[웹소켓] 연결 끊김 ({e}) - 3초 후 재연결")
+                    await asyncio.sleep(3)
+
+    async def _login(self, ws):
+        """접속 직후 토큰 기반 LOGIN 패킷 전송 및 응답 검증"""
+        login_packet = {"trnm": "LOGIN", "token": self.token}
+        await ws.send(json.dumps(login_packet))
+
+        raw_resp = await asyncio.wait_for(ws.recv(), timeout=10)
+        resp = json.loads(raw_resp)
+        return resp.get("trnm") == "LOGIN" and resp.get("return_code") == 0
+
+    def _drain_stale_commands(self):
+        """재연결 직후 일괄 재등록하므로 큐에 쌓여 있던 이전 REG/REMOVE 명령 비우기"""
+        while True:
+            try:
+                action, _ = self.cmd_queue.get_nowait()
+                if action == "STOP":
+                    self.is_running = False
+            except Empty:
+                break
+
+    async def _send_reg(self, ws, stock_codes, refresh="1"):
+        """실시간 체결(0B) 구독 등록 패킷 전송"""
+        packet = {
+            "trnm": "REG",
+            "grp_no": "1",
+            "refresh": refresh,
+            "data": [{"item": stock_codes, "type": ["0B"]}]
+        }
+        await ws.send(json.dumps(packet))
+
+    async def _send_remove(self, ws, stock_codes):
+        """실시간 체결(0B) 구독 해지 패킷 전송"""
+        packet = {
+            "trnm": "REMOVE",
+            "grp_no": "1",
+            "data": [{"item": stock_codes, "type": ["0B"]}]
+        }
+        await ws.send(json.dumps(packet))
+
+    async def _cmd_sender_loop(self, ws):
+        """UI 스레드가 넣은 구독/해지 명령을 감지해 웹소켓으로 즉시 송신"""
+        while self.is_running:
+            try:
+                action, stock_code = self.cmd_queue.get_nowait()
+                if action == "STOP":
+                    await ws.close()
+                    return
+                elif action == "REG" and stock_code:
+                    await self._send_reg(ws, [stock_code], refresh="1")
+                elif action == "REMOVE" and stock_code:
+                    await self._send_remove(ws, [stock_code])
+            except Empty:
+                await asyncio.sleep(0.05)
+
+    async def _recv_loop(self, ws):
+        """서버에서 내려오는 PING 및 REAL(0B 주식체결) 패킷 수신 처리"""
+        async for raw_msg in ws:
+            if not self.is_running:
+                break
+
+            msg = json.loads(raw_msg)
+            trnm = msg.get("trnm")
+
+            # 서버 생존 확인 PING은 받은 그대로 되돌려 전송
+            if trnm == "PING":
+                await ws.send(raw_msg)
+                continue
+
+            if trnm == "REAL":
+                for row in msg.get("data", []):
+                    if row.get("type") != "0B":
+                        continue
+
+                    stk_cd = row.get("item", "").strip()
+                    values = row.get("values", {})
+
+                    raw_price = values.get("10")
+                    raw_vol = values.get("15")
+                    exec_time = str(values.get("20", "")).strip()
+
+                    if not stk_cd or raw_price is None or raw_vol is None:
+                        continue
+
+                    try:
+                        price = abs(int(str(raw_price).replace(",", "")))
+                        tick_vol = abs(int(str(raw_vol).replace(",", "")))
+                    except ValueError:
+                        continue
+
+                    if not exec_time:
+                        exec_time = datetime.now().strftime("%H%M%S")
+
+                    self.tick_received.emit(stk_cd, price, tick_vol, exec_time)
+
 
 class HogaDataWorker(QThread):
     finished = Signal(bool, str, dict)
