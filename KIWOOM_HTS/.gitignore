@@ -1,0 +1,39 @@
+# 민감 정보 (API Key, Secret 등)
+.env
+.env.*
+
+# Python 캐시 및 컴파일 파일
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyo
+*.pyd
+
+# 가상환경
+venv/
+.venv/
+env/
+ENV/
+
+# 빌드 및 패키징 산출물 (PyInstaller / Nuitka 등)
+build/
+dist/
+*.spec
+*.build/
+*.dist/
+*.onefile-build/
+*.egg-info/
+
+# IDE 및 에디터 설정
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS 생성 임시 파일
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# 로그 및 임시 데이터
+*.log
