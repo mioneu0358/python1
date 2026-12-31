@@ -3,16 +3,17 @@ import os
 import math
 import json
 from datetime import datetime
-import py_compile
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QDockWidget, QLabel, QLineEdit, QTreeWidget, QTreeWidgetItem,
-    QTableWidget, QTabWidget, QComboBox, QSpinBox, QPushButton,
-    QStatusBar, QDialog, QGroupBox, QHeaderView, QToolBar,
+    QTableWidget, QTabWidget, QComboBox, QSpinBox, QDoubleSpinBox,
+    QPushButton, QStatusBar, QDialog, QGroupBox, QHeaderView, QToolBar,
     QColorDialog, QCheckBox, QMessageBox, QFrame, QGridLayout,
     QTableWidgetItem, QCompleter, QAbstractItemView, QMenu,
-    QScrollArea, QInputDialog, QLayout, QSizePolicy
+    QScrollArea, QInputDialog, QLayout, QSizePolicy,
+    QStyledItemDelegate, QStyle
 )
+
 from PySide6.QtCore import Qt, QTimer, QStringListModel, QRectF, QPointF, QRect, QSize, QPoint
 from PySide6.QtGui import QAction, QColor, QPainter, QPicture, QCursor, QPixmap, QFont
 import pyqtgraph as pg
@@ -21,7 +22,7 @@ from dotenv import load_dotenv, set_key
 from kiwoom_api import KiwoomRestAPI
 from Workers import (
     SystemInitWorker, ChartDataWorker, KiwoomWebSocketWorker,
-    HogaDataWorker, BalanceDataWorker
+    HogaDataWorker, BalanceDataWorker, OrderWorker
 )
 
 
@@ -122,6 +123,24 @@ def format_volume(v):
     if v < 1_000_000_000:
         return f"{v / 1_000_000:.2f}M"
     return f"{v / 1_000_000_000:.2f}B"
+
+
+def get_krx_tick_size(price):
+    """KRX 국내주식 가격대별 호가 단위(틱 사이즈)를 반환합니다."""
+    if price < 2_000:
+        return 1
+    if price < 5_000:
+        return 5
+    if price < 20_000:
+        return 10
+    if price < 50_000:
+        return 50
+    if price < 200_000:
+        return 100
+    if price < 500_000:
+        return 500
+    return 1_000
+
 
 
 def calc_sma(values, period):
@@ -411,6 +430,9 @@ class BalanceDialog(QDialog):
             "종목명", "매입가/현재가", "보유수량", "평가손익(수익률)", "매입/평가금액", "수수료/세금"
         ])
         self.balance_table.setShowGrid(True)
+        self.balance_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.balance_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+
         self.balance_table.setStyleSheet("""
             QTableWidget { gridline-color: #555555; border: 1px solid #555555; background-color: #1e1e1e; color: #ffffff; }
             QHeaderView::section { background-color: #2d2d30; color: #d4d4d4; border: 1px solid #555555; padding: 4px; font-weight: bold; }
@@ -2103,6 +2125,62 @@ class WatchlistTreeWidget(QTreeWidget):
             item.parent().removeChild(item)
         self.main_window.sync_and_save_watchlist()
 
+class HogaVolumeBarDelegate(QStyledItemDelegate):
+    """매도/매수 잔량 셀에 양 끝에서 중앙 호가 열로 향하는 가로막대와 수치를 함께 렌더링합니다."""
+
+    ROLE_VOL_RATIO = Qt.UserRole + 10
+    ROLE_BAR_SIDE = Qt.UserRole + 11    # "ask" 또는 "bid"
+    ROLE_HOGA_PRICE = Qt.UserRole + 12  # 해당 행의 호가 정수값
+
+    ASK_BAR_COLOR = QColor(76, 140, 255, 68)   # 매도 잔량 막대 (수치보다 연한 파랑)
+    BID_BAR_COLOR = QColor(255, 76, 76, 68)    # 매수 잔량 막대 (수치보다 연한 빨강)
+    ASK_TEXT_COLOR = QColor("#8cc2ff")
+    BID_TEXT_COLOR = QColor("#ff8a8a")
+    BASE_BG_COLOR = QColor("#1e1e1e")
+    SELECT_OVERLAY = QColor(255, 255, 255, 22)
+
+    def paint(self, painter, option, index):
+        side = index.data(self.ROLE_BAR_SIDE)
+        ratio = index.data(self.ROLE_VOL_RATIO)
+
+        if side in ("ask", "bid") and ratio is not None:
+            painter.save()
+
+            cell_rect = option.rect
+            painter.fillRect(cell_rect, self.BASE_BG_COLOR)
+
+            if option.state & QStyle.State_Selected:
+                painter.fillRect(cell_rect, self.SELECT_OVERLAY)
+
+            inner = cell_rect.adjusted(1, 2, -1, -2)
+            clamped = max(0.0, min(1.0, float(ratio)))
+            bar_w = int(round(inner.width() * clamped))
+
+            if bar_w > 0:
+                if side == "ask":
+                    bar_rect = QRect(inner.left(), inner.top(), bar_w, inner.height())
+                    painter.fillRect(bar_rect, self.ASK_BAR_COLOR)
+                else:
+                    bar_rect = QRect(
+                        inner.right() - bar_w + 1, inner.top(), bar_w, inner.height()
+                    )
+                    painter.fillRect(bar_rect, self.BID_BAR_COLOR)
+
+            text = index.data(Qt.DisplayRole) or ""
+            if text:
+                text_rect = inner.adjusted(5, 0, -5, 0)
+                if side == "ask":
+                    painter.setPen(self.ASK_TEXT_COLOR)
+                    painter.drawText(text_rect, Qt.AlignRight | Qt.AlignVCenter, text)
+                else:
+                    painter.setPen(self.BID_TEXT_COLOR)
+                    painter.drawText(text_rect, Qt.AlignLeft | Qt.AlignVCenter, text)
+
+            painter.restore()
+            return
+
+        super().paint(painter, option, index)
+
 
 # ==============================================================================
 # 7. 메인 HTS 윈도우
@@ -2119,7 +2197,13 @@ class HTSMainWindow(QMainWindow):
         self.right_dock = None
         self.stock_dict = {}
         self.current_balance_data = {}
+
+        # 현재 활성 차트 탭과 동기화되는 호가/주문 상태
         self.current_hoga_code = None
+        self.current_hoga_name = ""
+        self.latest_hoga_data = {}
+        self._price_initialized_for_stock = False
+        self._last_limit_price = 0
 
         self.setup_menus()
         self.setup_right_panel()
@@ -2153,7 +2237,7 @@ class HTSMainWindow(QMainWindow):
         main_toolbar.setMovable(False)
         main_toolbar.setStyleSheet("background-color: #252526; border-bottom: 1px solid #333;")
 
-        balance_btn = QPushButton("💰 내 잔고 현황 (새창)")
+        balance_btn = QPushButton("💲내 잔고 현황 ")
         balance_btn.setStyleSheet(
             "background-color: #2b5797; color: white; font-weight: bold; padding: 6px 12px; margin: 2px;"
         )
@@ -2161,10 +2245,12 @@ class HTSMainWindow(QMainWindow):
         main_toolbar.addWidget(balance_btn)
 
         central_layout.addWidget(main_toolbar)
-
+        
         self.chart_tabs = QTabWidget()
         self.chart_tabs.setTabsClosable(True)
         self.chart_tabs.tabCloseRequested.connect(self.close_chart_tab)
+        self.chart_tabs.currentChanged.connect(self.on_chart_tab_changed)
+
 
         central_layout.addWidget(self.chart_tabs)
         self.setCentralWidget(central_widget)
@@ -2183,6 +2269,8 @@ class HTSMainWindow(QMainWindow):
             )
             if not still_open:
                 self.ws_worker.unsubscribe(closed_code)
+        if self.chart_tabs.count() == 0:    
+            self._clear_active_stock_panel()
 
     def open_balance_dialog(self):
         dialog = BalanceDialog(self, self.api)
@@ -2222,46 +2310,254 @@ class HTSMainWindow(QMainWindow):
         self.load_watchlist_to_tree()
 
         # 2. 5호가창 및 매수/매도 주문 패널 병렬 배치
+                # 2. 실시간 5호가창(잔량 가로막대 포함) 및 [일반주문 | 소수점] 주문 패널 병렬 배치
         hoga_order_layout = QHBoxLayout()
 
         self.hoga_table = QTableWidget(10, 3)
         self.hoga_table.setHorizontalHeaderLabels(["매도잔량", "호가", "매수잔량"])
         self.hoga_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.hoga_table.verticalHeader().setVisible(False)
+        self.hoga_table.verticalHeader().setDefaultSectionSize(25)
         self.hoga_table.setShowGrid(True)
-        hoga_order_layout.addWidget(self.hoga_table, stretch=1)
+        self.hoga_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.hoga_table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.hoga_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.hoga_table.setStyleSheet("""
+            QTableWidget {
+                background-color: #1e1e1e;
+                gridline-color: #333336;
+                border: 1px solid #444444;
+                font-size: 12px;
+            }
+            QHeaderView::section {
+                background-color: #2d2d30;
+                color: #d4d4d4;
+                border: 1px solid #444444;
+                padding: 3px;
+                font-weight: bold;
+            }
+        """)
+        self.hoga_delegate = HogaVolumeBarDelegate(self.hoga_table)
+        self.hoga_table.setItemDelegate(self.hoga_delegate)
+        self.hoga_table.cellClicked.connect(self.on_hoga_cell_clicked)
+        hoga_order_layout.addWidget(self.hoga_table, stretch=11)
 
+        # 우측 주문 패널 (상단 종목 표시 + 일반주문 / 소수점 탭)
         order_group = QGroupBox("주문")
-        order_layout = QVBoxLayout(order_group)
+        order_group_layout = QVBoxLayout(order_group)
+        order_group_layout.setContentsMargins(8, 8, 8, 8)
+        order_group_layout.setSpacing(6)
 
+        self.lbl_order_stock = QLabel("종목: 미선택")
+        self.lbl_order_stock.setStyleSheet(
+            "color: #ffcc00; font-weight: bold; font-size: 12px; padding: 2px 0;"
+        )
+        order_group_layout.addWidget(self.lbl_order_stock)
+
+        self.order_mode_tabs = QTabWidget()
+        self.order_mode_tabs.setStyleSheet("""
+            QTabWidget::pane {
+                border: 1px solid #444444;
+                background-color: #1e1e1e;
+                top: -1px;
+            }
+            QTabBar::tab {
+                background-color: #252528;
+                color: #8e8e93;
+                border: 1px solid #3c3c3f;
+                border-bottom: none;
+                border-top-left-radius: 4px;
+                border-top-right-radius: 4px;
+                padding: 6px 14px;
+                margin-right: 2px;
+                font-weight: bold;
+            }
+            QTabBar::tab:hover:!selected {
+                background-color: #323236;
+                color: #d4d4d8;
+            }
+            QTabBar::tab:selected {
+                background-color: #2b5797;
+                color: #ffffff;
+                border: 1px solid #4c8cff;
+                border-top: 2px solid #60a5fa;
+                border-bottom: none;
+            }
+        """)
+
+        def make_field_label(text):
+            lbl = QLabel(text)
+            lbl.setFixedWidth(46)
+            lbl.setAlignment(Qt.AlignCenter)
+            lbl.setStyleSheet(
+                "background-color: #2d2d30; color: #d4d4d4; border: 1px solid #444444; "
+                "border-radius: 2px; padding: 4px 2px; font-size: 11px; font-weight: bold;"
+            )
+            return lbl
+        
+        # --- 탭 1: 일반주문 (온주 정수 매매) ---
+        regular_tab = QWidget()
+        regular_layout = QVBoxLayout(regular_tab)
+        regular_layout.setContentsMargins(6, 8, 6, 6)
+        regular_layout.setSpacing(6)
+
+        reg_grid = QGridLayout()
+        reg_grid.setHorizontalSpacing(6)
+        reg_grid.setVerticalSpacing(6)
+
+        # 행 0: 주문 유형
         self.order_type = QComboBox()
         self.order_type.addItems(["지정가", "시장가", "조건부지정가"])
-        order_layout.addWidget(self.order_type)
+        self.order_type.currentTextChanged.connect(self.on_order_type_changed)
+        reg_grid.addWidget(make_field_label("유형"), 0, 0)
+        reg_grid.addWidget(self.order_type, 0, 1)
 
+        # 행 1: 단가 (제목 셀과 숫자/단위 셀 분리)
         self.price_spin = QSpinBox()
-        self.price_spin.setPrefix("단가: ")
+        self.price_spin.setSuffix(" 원")
+        self.price_spin.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.price_spin.setRange(0, 10_000_000)
         self.price_spin.setSingleStep(100)
-        order_layout.addWidget(self.price_spin)
+        self.price_spin.setGroupSeparatorShown(True)
+        self.price_spin.valueChanged.connect(self.on_order_price_changed)
+        reg_grid.addWidget(make_field_label("단가"), 1, 0)
+        reg_grid.addWidget(self.price_spin, 1, 1)
 
+        # 행 2: 호가 원클릭 맞춤 버튼 (숫자 셀 폭에 맞춰 정렬)
+        quick_price_row = QHBoxLayout()
+        quick_price_row.setSpacing(4)
+        self.btn_set_ask1 = QPushButton("매도1호가")
+        self.btn_set_ask1.setStyleSheet(
+            "background-color: #1f2d42; color: #8cc2ff; padding: 3px; font-size: 11px;"
+        )
+        self.btn_set_ask1.clicked.connect(lambda: self._apply_quick_hoga("ask1"))
+
+        self.btn_set_bid1 = QPushButton("매수1호가")
+        self.btn_set_bid1.setStyleSheet(
+            "background-color: #421f24; color: #ff8a8a; padding: 3px; font-size: 11px;"
+        )
+        self.btn_set_bid1.clicked.connect(lambda: self._apply_quick_hoga("bid1"))
+        quick_price_row.addWidget(self.btn_set_ask1)
+        quick_price_row.addWidget(self.btn_set_bid1)
+        reg_grid.addLayout(quick_price_row, 2, 1)
+
+        # 행 3: 수량 (제목 셀과 숫자/단위 셀 분리)
         self.qty_spin = QSpinBox()
-        self.qty_spin.setPrefix("수량: ")
-        self.qty_spin.setRange(1, 100_000)
-        order_layout.addWidget(self.qty_spin)
+        self.qty_spin.setSuffix(" 주")
+        self.qty_spin.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.qty_spin.setRange(1, 1_000_000)
+        self.qty_spin.setGroupSeparatorShown(True)
+        self.qty_spin.valueChanged.connect(self.on_order_qty_changed)
+        reg_grid.addWidget(make_field_label("수량"), 3, 0)
+        reg_grid.addWidget(self.qty_spin, 3, 1)
 
-        buy_btn = QPushButton("매 수")
-        buy_btn.setStyleSheet(
+        regular_layout.addLayout(reg_grid)
+
+        self.lbl_est_amount = QLabel("예상금액: 0원")
+        self.lbl_est_amount.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.lbl_est_amount.setStyleSheet(
+            "color: #d4d4d8; font-size: 11px; font-weight: bold; padding: 2px;"
+        )
+        regular_layout.addWidget(self.lbl_est_amount)
+
+        order_btn_row = QHBoxLayout()
+        order_btn_row.setSpacing(6)
+        self.buy_btn = QPushButton("매 수")
+        self.buy_btn.setStyleSheet(
             "background-color: #3b1e1e; color: #ff4c4c; font-weight: bold; padding: 10px;"
         )
-        sell_btn = QPushButton("매 도")
-        sell_btn.setStyleSheet(
+        self.sell_btn = QPushButton("매 도")
+        self.sell_btn.setStyleSheet(
             "background-color: #1e253b; color: #4c8cff; font-weight: bold; padding: 10px;"
         )
-        order_layout.addWidget(buy_btn)
-        order_layout.addWidget(sell_btn)
+        self.buy_btn.clicked.connect(lambda: self.submit_regular_order("buy"))
+        self.sell_btn.clicked.connect(lambda: self.submit_regular_order("sell"))
 
-        hoga_order_layout.addWidget(order_group, stretch=1)
+
+        order_btn_row.addWidget(self.buy_btn)
+        order_btn_row.addWidget(self.sell_btn)
+        regular_layout.addLayout(order_btn_row)
+        regular_layout.addStretch()
+
+        self.order_mode_tabs.addTab(regular_tab, "일반주문")
+
+        # --- 탭 2: 소수점 주문 (제목 셀과 금액/수량 숫자 셀 분리) ---
+        fractional_tab = QWidget()
+        frac_layout = QVBoxLayout(fractional_tab)
+        frac_layout.setContentsMargins(6, 8, 6, 6)
+        frac_layout.setSpacing(6)
+
+        frac_grid = QGridLayout()
+        frac_grid.setHorizontalSpacing(6)
+        frac_grid.setVerticalSpacing(6)
+
+        # 행 0: 기준 선택
+        self.frac_unit_combo = QComboBox()
+        self.frac_unit_combo.addItems(["금액 기준 (1,000원)", "수량 기준 (0.001주)"])
+        self.frac_unit_combo.currentIndexChanged.connect(self.on_fractional_mode_changed)
+        frac_grid.addWidget(make_field_label("기준"), 0, 0)
+        frac_grid.addWidget(self.frac_unit_combo, 0, 1)
+
+        # 행 1: 동적 제목 셀("금액" <-> "수량") + 숫자 입력 셀
+        self.lbl_frac_field = make_field_label("금액")
+        frac_grid.addWidget(self.lbl_frac_field, 1, 0)
+
+        self.frac_amount_spin = QSpinBox()
+        self.frac_amount_spin.setSuffix(" 원")
+        self.frac_amount_spin.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.frac_amount_spin.setRange(1_000, 100_000_000)
+        self.frac_amount_spin.setSingleStep(1_000)
+        self.frac_amount_spin.setValue(10_000)
+        self.frac_amount_spin.setGroupSeparatorShown(True)
+        self.frac_amount_spin.valueChanged.connect(self.update_order_summary)
+        frac_grid.addWidget(self.frac_amount_spin, 1, 1)
+
+        self.frac_qty_spin = QDoubleSpinBox()
+        self.frac_qty_spin.setSuffix(" 주")
+        self.frac_qty_spin.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.frac_qty_spin.setDecimals(3)
+        self.frac_qty_spin.setRange(0.001, 10_000.000)
+        self.frac_qty_spin.setSingleStep(0.100)
+        self.frac_qty_spin.setValue(0.500)
+        self.frac_qty_spin.valueChanged.connect(self.update_order_summary)
+        self.frac_qty_spin.hide()
+        frac_grid.addWidget(self.frac_qty_spin, 1, 1)
+
+        frac_layout.addLayout(frac_grid)
+
+        self.lbl_frac_est = QLabel("예상 환산: 호가 수신 대기 중")
+        self.lbl_frac_est.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.lbl_frac_est.setStyleSheet("color: #d4d4d8; font-size: 11px;")
+        frac_layout.addWidget(self.lbl_frac_est)
+
+        frac_notice = QLabel("※ 소수점 매매는 실전 계좌 전용 TR 연동 단계에서 활성화됩니다.")
+        frac_notice.setWordWrap(True)
+        frac_notice.setStyleSheet("color: #9ca3af; font-size: 10px;")
+        frac_layout.addWidget(frac_notice)
+
+        frac_btn_row = QHBoxLayout()
+        frac_btn_row.setSpacing(6)
+        self.frac_buy_btn = QPushButton("소수점 매수")
+        self.frac_buy_btn.setEnabled(False)
+        self.frac_buy_btn.setStyleSheet(
+            "background-color: #2d2424; color: #8c5a5a; font-weight: bold; padding: 8px;"
+        )
+        self.frac_sell_btn = QPushButton("소수점 매도")
+        self.frac_sell_btn.setEnabled(False)
+        self.frac_sell_btn.setStyleSheet(
+            "background-color: #242833; color: #5a708c; font-weight: bold; padding: 8px;"
+        )
+        frac_btn_row.addWidget(self.frac_buy_btn)
+        frac_btn_row.addWidget(self.frac_sell_btn)
+        frac_layout.addLayout(frac_btn_row)
+        frac_layout.addStretch()
+
+        self.order_mode_tabs.addTab(fractional_tab, "소수점")
+
+        order_group_layout.addWidget(self.order_mode_tabs)
+        hoga_order_layout.addWidget(order_group, stretch=10)
         layout.addLayout(hoga_order_layout)
+
 
         # 3. 미체결 내역 테이블
         self.unfilled_tabs = QTabWidget()
@@ -2270,6 +2566,9 @@ class HTSMainWindow(QMainWindow):
             "주문번호", "종목명", "구분", "단가", "잔량", "상태", "작업"
         ])
         self.unfilled_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.unfilled_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.unfilled_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.unfilled_table.verticalHeader().setVisible(False)
 
         btn_widget = QWidget()
         btn_layout = QHBoxLayout(btn_widget)
@@ -2477,6 +2776,14 @@ class HTSMainWindow(QMainWindow):
             self.search_box.setCompleter(completer)
             self.statusbar.showMessage(f"초기화 완료 (종목 {len(master_list)}개 로드)", 3000)
 
+
+
+    def _resolve_stock_name(self, stock_code):
+        for k, v in self.stock_dict.items():
+            if v == stock_code and " (" not in k and k != stock_code:
+                return k
+        return stock_code
+
     def search_stock_action(self):
         search_text = self.search_box.text().strip()
         if not search_text:
@@ -2487,6 +2794,8 @@ class HTSMainWindow(QMainWindow):
             self.statusbar.showMessage(f"[{stock_code}] 데이터 조회 중...", 3000)
             self.search_box.clearFocus()
             stock_name = search_text.split(" (")[0]
+            if stock_name == stock_code:
+                stock_name = self._resolve_stock_name(stock_code)
             self.open_or_focus_chart_tab(stock_code, stock_name)
         else:
             self.statusbar.showMessage(f"해당 종목을 찾을 수 없습니다: {search_text}", 5000)
@@ -2496,75 +2805,369 @@ class HTSMainWindow(QMainWindow):
         if hasattr(self, "ws_worker"):
             self.ws_worker.subscribe(stock_code)
 
+        prev_idx = self.chart_tabs.currentIndex()
+        target_idx = -1
+
         for i in range(self.chart_tabs.count()):
             tab = self.chart_tabs.widget(i)
             if isinstance(tab, SingleChartTab) and tab.stock_code == stock_code:
-                self.chart_tabs.setCurrentIndex(i)
+                target_idx = i
                 break
-        else:
-            new_tab = SingleChartTab(self, stock_code, initial_tf="분봉(5분)")
-            idx = self.chart_tabs.addTab(new_tab, f"{stock_name} ({stock_code})")
-            self.chart_tabs.setCurrentIndex(idx)
 
+        if target_idx == -1:
+            new_tab = SingleChartTab(self, stock_code, initial_tf="분봉(5분)")
+            target_idx = self.chart_tabs.addTab(new_tab, f"{stock_name} ({stock_code})")
+
+        self.chart_tabs.setCurrentIndex(target_idx)
+
+        if prev_idx == target_idx and self.current_hoga_code != stock_code:
+            self.sync_active_stock(stock_code, stock_name)
+
+    def on_chart_tab_changed(self, index):
+        """차트 탭 전환 시 우측 호가창, 주문 종목, 실시간 호가(0D) 구독을 자동 동기화합니다."""
+        if index < 0:
+            self._clear_active_stock_panel()
+            return
+
+        tab = self.chart_tabs.widget(index)
+        if not isinstance(tab, SingleChartTab):
+            return
+
+        tab_title = self.chart_tabs.tabText(index)
+        stock_name = tab_title.split(" (")[0]
+        self.sync_active_stock(tab.stock_code, stock_name)
+
+    def sync_active_stock(self, stock_code, stock_name):
+        """활성 종목 변경 시 1회성 초기 호가 스냅샷 조회와 실시간 0D 호가 구독을 교체합니다."""
         self.current_hoga_code = stock_code
-        self.request_hoga_update()
-        if not hasattr(self, "hoga_timer"):
-            self.hoga_timer = QTimer(self)
-            self.hoga_timer.timeout.connect(self.request_hoga_update)
-        self.hoga_timer.start(1500)
+        self.current_hoga_name = stock_name
+        self.latest_hoga_data = {}
+        self._price_initialized_for_stock = False
+        self._last_limit_price = 0
+
+        self.lbl_order_stock.setText(f"종목: {stock_name} ({stock_code})")
+        self.hoga_table.clearContents()
+
+        if self.order_type.currentText() != "시장가":
+            self._set_order_price(0)
+        self.update_order_summary()
+
+        if hasattr(self, "ws_worker"):
+            self.ws_worker.subscribe_hoga(stock_code)
+
+        self.request_hoga_snapshot(stock_code)
+
+    def _clear_active_stock_panel(self):
+        """모든 차트 탭이 닫혔을 때 우측 호가창과 주문 패널을 초기화합니다."""
+        self.current_hoga_code = None
+        self.current_hoga_name = ""
+        self.latest_hoga_data = {}
+        self._price_initialized_for_stock = False
+        self._last_limit_price = 0
+
+        self.lbl_order_stock.setText("종목: 미선택")
+        self.hoga_table.clearContents()
+        if self.order_type.currentText() != "시장가":
+            self._set_order_price(0)
+        self.update_order_summary()
+
+        if hasattr(self, "ws_worker"):
+            self.ws_worker.unsubscribe_hoga()
+
+    def _get_reference_hoga_price(self, side="ask1"):
+        ask_prices = self.latest_hoga_data.get("ask_prices", [])
+        bid_prices = self.latest_hoga_data.get("bid_prices", [])
+        ask1 = ask_prices[-1] if ask_prices else 0
+        bid1 = bid_prices[0] if bid_prices else 0
+
+        if side == "bid1":
+            return bid1 if bid1 > 0 else ask1
+        return ask1 if ask1 > 0 else bid1
+
+    def _set_order_price(self, price):
+        price = max(0, int(price))
+        self.price_spin.blockSignals(True)
+        self.price_spin.setSingleStep(get_krx_tick_size(price) if price > 0 else 100)
+        self.price_spin.setValue(price)
+        self.price_spin.blockSignals(False)
+        if price > 0:
+            self._last_limit_price = price
+        self.update_order_summary()
+
+    def _apply_quick_hoga(self, side):
+        ref_price = self._get_reference_hoga_price(side)
+        if ref_price <= 0:
+            return
+        if self.order_type.currentText() == "시장가":
+            self.order_type.setCurrentText("지정가")
+        self._price_initialized_for_stock = True
+        self._set_order_price(ref_price)
+
+    def on_hoga_cell_clicked(self, row, col):
+        price_item = self.hoga_table.item(row, 1)
+        if not price_item:
+            return
+        clicked_price = price_item.data(HogaVolumeBarDelegate.ROLE_HOGA_PRICE)
+        if not clicked_price or clicked_price <= 0:
+            return
+
+        if self.order_type.currentText() == "시장가":
+            self.order_type.setCurrentText("지정가")
+
+        self._price_initialized_for_stock = True
+        self._set_order_price(clicked_price)
+
+    def on_order_type_changed(self, order_type_text):
+        is_market = (order_type_text == "시장가")
+        if is_market:
+            if self.price_spin.value() > 0:
+                self._last_limit_price = self.price_spin.value()
+            self.price_spin.blockSignals(True)
+            self.price_spin.setSpecialValueText("시장가")
+            self.price_spin.setValue(0)
+            self.price_spin.setEnabled(False)
+            self.price_spin.blockSignals(False)
+        else:
+            restore_price = self._last_limit_price or self._get_reference_hoga_price("ask1")
+            self.price_spin.blockSignals(True)
+            self.price_spin.setSpecialValueText("")
+            self.price_spin.setEnabled(True)
+            self.price_spin.setSingleStep(
+                get_krx_tick_size(restore_price) if restore_price > 0 else 100
+            )
+            self.price_spin.setValue(restore_price)
+            self.price_spin.blockSignals(False)
+
+        self.update_order_summary()
+
+    def on_order_price_changed(self, value):
+        if value > 0:
+            self._last_limit_price = value
+            self._price_initialized_for_stock = True
+            self.price_spin.setSingleStep(get_krx_tick_size(value))
+        self.update_order_summary()
+
+    def on_order_qty_changed(self, qty):
+        if self.order_type.currentText() != "시장가" and self.price_spin.value() == 0:
+            ref_price = self._get_reference_hoga_price("ask1")
+            if ref_price > 0:
+                self._price_initialized_for_stock = True
+                self._set_order_price(ref_price)
+                return
+        self.update_order_summary()
+
+    def on_fractional_mode_changed(self, idx):
+        is_amount_mode = (idx == 0)
+        self.lbl_frac_field.setText("금액" if is_amount_mode else "수량")
+        self.frac_amount_spin.setVisible(is_amount_mode)
+        self.frac_qty_spin.setVisible(not is_amount_mode)
+        self.update_order_summary()
+
+    def update_order_summary(self):
+        qty = self.qty_spin.value()
+        ref_price = self._get_reference_hoga_price("ask1")
+
+        if self.order_type.currentText() == "시장가":
+            if ref_price > 0:
+                self.lbl_est_amount.setText(f"예상금액: 약 {ref_price * qty:,}원 (시장가)")
+            else:
+                self.lbl_est_amount.setText("예상금액: 시장가 체결")
+        else:
+            unit_price = self.price_spin.value()
+            self.lbl_est_amount.setText(f"예상금액: {unit_price * qty:,}원")
+
+        if ref_price > 0:
+            if self.frac_unit_combo.currentIndex() == 0:
+                est_shares = self.frac_amount_spin.value() / ref_price
+                self.lbl_frac_est.setText(f"예상 수량: 약 {est_shares:.3f}주 (기준 {ref_price:,}원)")
+            else:
+                est_won = int(round(self.frac_qty_spin.value() * ref_price))
+                self.lbl_frac_est.setText(f"예상 금액: 약 {est_won:,}원 (기준 {ref_price:,}원)")
+        else:
+            self.lbl_frac_est.setText("예상 환산: 호가 수신 대기 중")
+
+    def _push_ticker_notice(self, message): 
+        """하단 티커 및 상태바에 최신 주문/체결 알림을 즉시 반영합니다."""
+        self.ticker_messages.insert(0, message)
+        self.ticker_messages = self.ticker_messages[:15]
+        self.current_ticker_idx = 0
+        self.ticker_label.setText("  ▶  " + message)
+        self.statusbar.showMessage(message, 6000)
+
+    def submit_regular_order(self, side):
+        """일반주문(온주) 유효성 검사 후 확인 팝업을 거쳐 매수/매도 주문을 전송합니다."""
+        if not self.current_hoga_code:
+            QMessageBox.warning(self, "주문 불가", "먼저 차트 탭에서 주문할 종목을 선택해 주세요.")
+            return
+
+        order_type_text = self.order_type.currentText()
+        trde_tp_map = {"지정가": "0", "시장가": "3", "조건부지정가": "5"}
+        trde_tp = trde_tp_map.get(order_type_text, "0")
+
+        qty = self.qty_spin.value()
+        price = 0 if trde_tp == "3" else self.price_spin.value()
+
+        # 지정가/조건부지정가 단가 및 KRX 호가단위 검증
+        if trde_tp != "3":
+            if price <= 0:
+                QMessageBox.warning(self, "단가 오류", "주문 단가는 0원보다 커야 합니다.")
+                return
+            tick = get_krx_tick_size(price)
+            if price % tick != 0:
+                QMessageBox.warning(
+                    self,
+                    "호가 단위 오류",
+                    f"{price:,}원은 KRX 호가 단위({tick:,}원)에 맞지 않습니다.\n"
+                    f"호가 단위에 맞춰 단가를 조정해 주세요."
+                )
+                return
+
+        side_kor = "매수" if side == "buy" else "매도"
+        price_desc = "시장가" if trde_tp == "3" else f"{price:,}원"
+        est_desc = (
+            "시장가 체결"
+            if trde_tp == "3"
+            else f"{price * qty:,}원"
+        )
+
+        confirm = QMessageBox.question(
+            self,
+            f"{side_kor} 주문 확인",
+            f"종목: {self.current_hoga_name} ({self.current_hoga_code})\n"
+            f"구분: {side_kor} ({order_type_text})\n"
+            f"단가: {price_desc}\n"
+            f"수량: {qty:,}주\n"
+            f"예상금액: {est_desc}\n\n"
+            f"주문을 전송하시겠습니까?",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No
+        )
+        if confirm != QMessageBox.Yes:
+            return
+
+        # 중복 주문 방지 잠금
+        self.buy_btn.setEnabled(False)
+        self.sell_btn.setEnabled(False)
+        self.statusbar.showMessage(
+            f"[주문전송] {self.current_hoga_name} {side_kor} {qty:,}주 요청 중..."
+        )
+
+        self.order_worker = OrderWorker(
+            self.api,
+            side=side,
+            stock_code=self.current_hoga_code,
+            stock_name=self.current_hoga_name,
+            qty=qty,
+            price=price,
+            trde_tp=trde_tp
+        )
+        self.order_worker.finished.connect(self.on_order_result)
+        self.order_worker.start()
+
+    def on_order_result(self, success, info):
+        """REST 주문 요청 결과를 UI에 통보하고 버튼 잠금을 해제합니다."""
+        self.buy_btn.setEnabled(True)
+        self.sell_btn.setEnabled(True)
+
+        side_kor = "매수" if info["side"] == "buy" else "매도"
+        stk_nm = info["stock_name"]
+        qty = info["qty"]
+        price_txt = "시장가" if info["trde_tp"] == "3" else f"{info['price']:,}원"
+
+        if success:
+            ord_no = info.get("ord_no", "")
+            msg = f"[주문접수] {stk_nm} {side_kor} {qty:,}주 @ {price_txt} (주문번호: {ord_no})"
+            self._push_ticker_notice(msg)
+        else:
+            err_msg = info.get("return_msg") or "알 수 없는 오류"
+            msg = f"[주문실패] {stk_nm} {side_kor} 거절: {err_msg}"
+            self._push_ticker_notice(msg)
+            QMessageBox.warning(self, "주문 실패", f"{stk_nm} {side_kor} 주문이 거절되었습니다.\n\n사유: {err_msg}")
+
+    def on_order_notice(self, notice):
+        """웹소켓 00(주문체결) 실시간 통보를 하단 티커 및 상태바에 즉시 표시합니다."""
+        status = notice.get("ord_status", "")
+        gubun = notice.get("ord_gubun", "")
+        stk_nm = notice.get("stk_nm", "")
+        ord_no = notice.get("ord_no", "")
+        exec_qty = notice.get("exec_qty", 0)
+        exec_price = notice.get("exec_price", 0)
+        unfilled = notice.get("unfilled_qty", 0)
+
+        if status == "체결" and exec_qty > 0:
+            msg = (
+                f"[체결통보] {stk_nm} {gubun} {exec_qty:,}주 @ {exec_price:,}원 "
+                f"(잔량: {unfilled:,}주 | 주문번호: {ord_no})"
+            )
+        else:
+            ord_qty = notice.get("ord_qty", 0)
+            ord_price = notice.get("ord_price", 0)
+            msg = (
+                f"[주문통보:{status}] {stk_nm} {gubun} {ord_qty:,}주 @ {ord_price:,}원 "
+                f"(주문번호: {ord_no})"
+            )
+        self._push_ticker_notice(msg)
+
 
     def on_realtime_tick(self, stock_code, price, tick_vol, exec_time):
-        """웹소켓 실시간 체결 데이터를 해당 종목의 열린 차트 탭에 전달합니다."""
         for i in range(self.chart_tabs.count()):
             tab = self.chart_tabs.widget(i)
             if isinstance(tab, SingleChartTab) and tab.stock_code == stock_code:
                 tab.update_realtime_tick(price, tick_vol, exec_time)
-    
+
+    def on_realtime_hoga(self, stock_code, data):
+        """웹소켓 실시간 호가(0D) 패킷을 호가 테이블에 반영합니다."""
+        self.update_hoga_table_ui(True, stock_code, data)
+
     def on_ws_status_changed(self, msg):
         self.statusbar.showMessage(msg, 4000)
 
     def closeEvent(self, event):
-        """프로그램 종료 시 백그라운드 웹소켓 스레드와 호가 타이머를 안전하게 종료합니다."""
-        if hasattr(self, "hoga_timer"):
-            self.hoga_timer.stop()
         if hasattr(self, "ws_worker"):
             self.ws_worker.stop()
             self.ws_worker.wait(2000)
         super().closeEvent(event)
 
-    def request_hoga_update(self):
-        """1.5초 주기로 현재 선택 종목의 호가 데이터를 백그라운드 요청합니다."""
-        if self.current_hoga_code:
-            self.hoga_worker = HogaDataWorker(self.api, self.current_hoga_code)
-            self.hoga_worker.finished.connect(self.update_hoga_table_ui)
-            self.hoga_worker.start()
+    def request_hoga_snapshot(self, stock_code):
+        if not stock_code:
+            return
+        self.hoga_worker = HogaDataWorker(self.api, stock_code)
+        self.hoga_worker.finished.connect(self.update_hoga_table_ui)
+        self.hoga_worker.start()
 
     def update_hoga_table_ui(self, success, stock_code, data):
-        """5호가(총 10행) 기준으로 셀을 재사용하여 깜빡임 없이 호가창을 갱신합니다."""
-        if not success or not data:
+        """5호가(총 10행) 기준으로 셀을 재사용하고 잔량 가로막대 비율을 갱신합니다."""
+        if not success or not data or stock_code != self.current_hoga_code:
             return
 
         DISPLAY_LEVELS = 5
         TOTAL_ROWS = DISPLAY_LEVELS * 2
-
-        if self.hoga_table.rowCount() != TOTAL_ROWS:
-            self.hoga_table.setRowCount(TOTAL_ROWS)
-            self.hoga_table.clearContents()
 
         ask_prices = data.get("ask_prices", [])
         ask_vols = data.get("ask_vols", [])
         bid_prices = data.get("bid_prices", [])
         bid_vols = data.get("bid_vols", [])
 
-        if len(ask_prices) < 10 or len(bid_prices) < 10:
+        if len(ask_prices) < DISPLAY_LEVELS or len(bid_prices) < DISPLAY_LEVELS:
             return
+
+        self.latest_hoga_data = data
+
+        if self.hoga_table.rowCount() != TOTAL_ROWS:
+            self.hoga_table.setRowCount(TOTAL_ROWS)
+            self.hoga_table.clearContents()
 
         disp_ask_prices = ask_prices[-DISPLAY_LEVELS:]
         disp_ask_vols = ask_vols[-DISPLAY_LEVELS:]
         disp_bid_prices = bid_prices[:DISPLAY_LEVELS]
         disp_bid_vols = bid_vols[:DISPLAY_LEVELS]
 
-        def set_cell(row, col, text, align, fg_color=None, bg_color=None):
+        max_vol = max(disp_ask_vols + disp_bid_vols + [1])
+
+        def set_cell(
+            row, col, text, align, fg_color=None, bg_color=None,
+            vol_ratio=None, bar_side=None, hoga_price=0, bold=False
+        ):
             item = self.hoga_table.item(row, col)
             if not item:
                 item = QTableWidgetItem(text)
@@ -2577,22 +3180,58 @@ class HTSMainWindow(QMainWindow):
                 item.setForeground(QColor(fg_color))
             if bg_color:
                 item.setBackground(QColor(bg_color))
+            else:
+                item.setBackground(QColor("#1e1e1e"))
+
+            font = item.font()
+            font.setBold(bold)
+            item.setFont(font)
+
+            item.setData(HogaVolumeBarDelegate.ROLE_VOL_RATIO, vol_ratio)
+            item.setData(HogaVolumeBarDelegate.ROLE_BAR_SIDE, bar_side)
+            item.setData(HogaVolumeBarDelegate.ROLE_HOGA_PRICE, hoga_price)
 
         for i in range(DISPLAY_LEVELS):
-            set_cell(i, 0, f"{disp_ask_vols[i]:,}", Qt.AlignRight | Qt.AlignVCenter, fg_color="#4c8cff")
-            set_cell(i, 1, f"{disp_ask_prices[i]:,}", Qt.AlignCenter, bg_color="#1a2b4c")
-            set_cell(i, 2, "", Qt.AlignCenter)
+            p = disp_ask_prices[i]
+            v = disp_ask_vols[i]
+            set_cell(
+                i, 0, (f"{v:,}" if v > 0 else ""), Qt.AlignRight | Qt.AlignVCenter,
+                vol_ratio=(v / max_vol if v > 0 else 0.0), bar_side="ask", hoga_price=p
+            )
+            set_cell(
+                i, 1, (f"{p:,}" if p > 0 else ""), Qt.AlignCenter,
+                fg_color="#dbeafe", bg_color="#1a2b4c", hoga_price=p,
+                bold=(i == DISPLAY_LEVELS - 1)
+            )
+            set_cell(i, 2, "", Qt.AlignCenter, hoga_price=p)
 
         for i in range(DISPLAY_LEVELS):
             row = i + DISPLAY_LEVELS
-            set_cell(row, 0, "", Qt.AlignCenter)
-            set_cell(row, 1, f"{disp_bid_prices[i]:,}", Qt.AlignCenter, bg_color="#4c1a1a")
-            set_cell(row, 2, f"{disp_bid_vols[i]:,}", Qt.AlignRight | Qt.AlignVCenter, fg_color="#ff4c4c")
+            p = disp_bid_prices[i]
+            v = disp_bid_vols[i]
+            set_cell(row, 0, "", Qt.AlignCenter, hoga_price=p)
+            set_cell(
+                row, 1, (f"{p:,}" if p > 0 else ""), Qt.AlignCenter,
+                fg_color="#fee2e2", bg_color="#4c1a1a", hoga_price=p,
+                bold=(i == 0)
+            )
+            set_cell(
+                row, 2, (f"{v:,}" if v > 0 else ""), Qt.AlignLeft | Qt.AlignVCenter,
+                vol_ratio=(v / max_vol if v > 0 else 0.0), bar_side="bid", hoga_price=p
+            )
 
-        middle_item = self.hoga_table.item(DISPLAY_LEVELS, 1)
-        if middle_item:
-            self.hoga_table.scrollToItem(middle_item, QAbstractItemView.PositionAtCenter)
+        self.hoga_table.viewport().update()
 
+        default_price = self._get_reference_hoga_price("ask1")
+        if not self._price_initialized_for_stock and default_price > 0:
+            self._price_initialized_for_stock = True
+            self._last_limit_price = default_price
+            if self.order_type.currentText() != "시장가":
+                self._set_order_price(default_price)
+            else:
+                self.update_order_summary()
+        else:
+            self.update_order_summary()
 
 if __name__ == "__main__":
     app = QApplication(sys.argv)
@@ -2600,7 +3239,11 @@ if __name__ == "__main__":
 
     app.setStyleSheet("""
         QWidget { background-color: #1e1e1e; color: #ffffff; }
-        QLineEdit, QComboBox, QSpinBox { background-color: #2d2d30; border: 1px solid #555555; color: #ffffff; }
+        QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {
+            background-color: #2d2d30;
+            border: 1px solid #555555;
+            color: #ffffff;
+        }
         QDockWidget::title { background-color: #2d2d30; text-align: center; padding: 4px; }
     """)
 
@@ -2615,7 +3258,10 @@ if __name__ == "__main__":
             token=kiwoom_api.access_token,
             is_mock=kiwoom_api.is_mock
         )
+
         window.ws_worker.tick_received.connect(window.on_realtime_tick)
+        window.ws_worker.hoga_received.connect(window.on_realtime_hoga)
+        window.ws_worker.order_notice_received.connect(window.on_order_notice)        
         window.ws_worker.status_changed.connect(window.on_ws_status_changed)
         window.ws_worker.start()
 

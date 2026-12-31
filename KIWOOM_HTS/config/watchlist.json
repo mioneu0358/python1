@@ -8,6 +8,11 @@
                 "type": "stock",
                 "name": "삼성전자",
                 "code": "005930"
+            },
+            {
+                "type": "stock",
+                "name": "SK하이닉스",
+                "code": "000660"
             }
         ]
     }

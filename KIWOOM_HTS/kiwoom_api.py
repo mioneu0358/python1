@@ -157,6 +157,43 @@ class KiwoomRestAPI:
         
         # 워커에서 파싱할 때 어떤 데이터 키를 찾아야 하는지 알 수 있도록 api_id도 함께 반환
         return response.json(), api_id
+
+    def send_order(
+        self,
+        side,
+        stk_cd,
+        ord_qty,
+        ord_uv=0,
+        trde_tp="0",
+        dmst_stex_tp="KRX",
+        cond_uv=""
+    ):
+        """
+        주식 매수/매도 주문 (매수: kt10000, 매도: kt10001)
+        - side: 'buy' 또는 'sell'
+        - trde_tp: '0'(지정가/보통), '3'(시장가), '5'(조건부지정가)
+        """
+        endpoint = "/api/dostk/ordr"
+        url = self.base_url + endpoint
+
+        api_id = "kt10000" if side == "buy" else "kt10001"
+        headers = self.get_headers(api_id=api_id)
+
+        # 시장가(3) 주문 시 단가는 공란으로 전송
+        price_str = "" if str(trde_tp) == "3" else str(int(ord_uv))
+
+        params = {
+            "dmst_stex_tp": dmst_stex_tp,
+            "stk_cd": str(stk_cd),
+            "ord_qty": str(int(ord_qty)),
+            "ord_uv": price_str,
+            "trde_tp": str(trde_tp),
+            "cond_uv": str(cond_uv) if cond_uv else ""
+        }
+
+        response = requests.post(url, headers=headers, json=params, timeout=10)
+        return response.json()
+
     
 if __name__ == "__main__":
     load_dotenv()
